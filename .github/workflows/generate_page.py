@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 import os
+import time
 
 
 # 自建 Worker 鉴权：密钥只从环境变量读取，绝不写进代码或提交历史
@@ -36,23 +37,32 @@ BACKTEST_START = "2016-08-03"
 # ─── 数据获取 ───────────────────────────────────────────────────
 API_BASE = "https://a-stock-api.wj4020410.workers.dev"
 
-def fetch_index_data(code, market="sh", start_date="20100101"):
+def fetch_index_data(code, market="sh", start_date="20100101", tries=3):
     # 数据源统一改走 a-stock-api Worker（Cloudflare），彻底去掉对 akshare / 腾讯/中证接口的直连依赖。
-    try:
-        if code == "H30269":
-            j = requests.get(f"{API_BASE}/api/csindex", params={"symbol": code, "start": "20160803"}, timeout=60, headers=_worker_headers()).json()
-            df = pd.DataFrame(j.get("data", []))
-        else:
-            symbol = f"sz{code}" if market == "sz" else f"sh{code}"
-            j = requests.get(f"{API_BASE}/api/kline", params={"symbol": symbol, "start": "2010-01-01"}, timeout=60, headers=_worker_headers()).json()
-            df = pd.DataFrame(j.get("data", []))
-        if df is None or len(df) == 0:
-            return None
-        df["date"] = pd.to_datetime(df["date"])
-        return df
-    except Exception as e:
-        print("fetch_index_data error:", e)
-        return None
+    # 2026-12-14：加 3 次重试。当天 14:13 的定时运行因上游瞬时返回空表失败
+    # （RuntimeError: 无法获取红利低波指数数据），20 分钟后手动重跑即成功；
+    # 原来单次请求没有重试，一次抖动就让整轮红掉。
+    last = None
+    for i in range(tries):
+        try:
+            if code == "H30269":
+                j = requests.get(f"{API_BASE}/api/csindex", params={"symbol": code, "start": "20160803"}, timeout=60, headers=_worker_headers()).json()
+                df = pd.DataFrame(j.get("data", []))
+            else:
+                symbol = f"sz{code}" if market == "sz" else f"sh{code}"
+                j = requests.get(f"{API_BASE}/api/kline", params={"symbol": symbol, "start": "2010-01-01"}, timeout=60, headers=_worker_headers()).json()
+                df = pd.DataFrame(j.get("data", []))
+            if df is not None and len(df) > 0:
+                df["date"] = pd.to_datetime(df["date"])
+                return df
+            last = "返回空表"
+        except Exception as e:
+            last = e
+        if i + 1 < tries:
+            print(f"fetch_index_data({code}) 第 {i+1} 次失败：{last}，3 秒后重试")
+            time.sleep(3)
+    print("fetch_index_data error:", code, last)
+    return None
 
 def normalize(df, date_col, close_col, open_col=None):
     cols = [date_col, close_col]
